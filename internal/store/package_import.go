@@ -307,6 +307,10 @@ type PackageImportReport struct {
 	// moved to a note type that no longer declares their template. The card_states and reviews rows
 	// of those cards stay.
 	CardsRemoved int `json:"cards_removed"`
+	// NoteTypesPruned counts the empty duplicate note types this import removed: rows of the target
+	// deck that shared an Anki origin, a name and a structure with a note type the package resolved.
+	// A duplicate that still holds notes is never removed and is not counted here.
+	NoteTypesPruned int `json:"note_types_pruned,omitempty"`
 }
 
 // ErrPackageDryRun is the internal dry_run sentinel: once planning is done it rolls the transaction back, leaving no writes.

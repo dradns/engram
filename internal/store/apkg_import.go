@@ -685,40 +685,110 @@ func copyPackageIDs(dst *notetype.Config, src notetype.Config) {
 	}
 }
 
-// resolvePackageNoteTypes creates or reuses the note types of the target deck.
+// noteTypeMatchKey identifies a stored note type by the Anki notetype id it came from and the name it
+// was imported with. One Anki collection may hold two note types that share original_id (clones of one
+// source), so the origin alone is not an identity: matching by it alone moves a re-import onto the
+// wrong row and then creates a copy of the type it just left.
+type noteTypeMatchKey struct {
+	origin int64
+	name   string
+}
+
+// noteTypeOrigin returns the Anki notetype id a stored config was imported from. A config without an
+// AnkiOrigin was created inside Engram and has no package counterpart to match.
+func noteTypeOrigin(cfg notetype.Config) (int64, bool) {
+	if cfg.AnkiOrigin == nil {
+		return 0, false
+	}
+	return cfg.AnkiOrigin.NoteTypeID, true
+}
+
+// noteTypeStructure is the part of a config that tells two versions of one note type apart: the field
+// names in order and the template names in order. Two rows with one structure that share an origin
+// and a name are copies of the same note type; a row with another structure is a different version.
+func noteTypeStructure(cfg notetype.Config) string {
+	parts := make([]string, 0, len(cfg.Fields)+len(cfg.Templates))
+	for i := range cfg.Fields {
+		parts = append(parts, "field\x00"+cfg.Fields[i].Name)
+	}
+	for i := range cfg.Templates {
+		parts = append(parts, "template\x00"+cfg.Templates[i].Name)
+	}
+	return strings.Join(parts, "\x01")
+}
+
+// resolvePackageNoteTypes creates or reuses the note types of the target deck and reports how many
+// duplicate note types it pruned.
 //
-// A note type is matched by anki_origin.notetype_id. When the stored and imported field and
-// template structure is equal, the stored row is overwritten in place (templates, CSS and the
-// other config values) and keeps its id. Otherwise a new note type is created; the matched notes
-// are moved onto it when their content is written, and their cards' template ids are remapped by
-// ordinal.
-func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pkg *apkg.Package) (map[int64]*typeTarget, error) {
+// A note type is matched to a stored row by, in order:
+//
+//  1. its Anki notetype id and its name - the identity a re-import of the same collection needs when
+//     two note types share original_id;
+//  2. its Anki notetype id alone when the package carries exactly one note type for that id and the
+//     deck holds exactly one unused row with it - this keeps a type that was renamed inside Engram
+//     matched instead of duplicated;
+//  3. its name and structure among stored rows that came from Anki under another id - this keeps a
+//     round trip idempotent when the origin is unknown.
+//
+// When the stored and imported field and template structure is equal, the stored row is overwritten in
+// place (templates, CSS and the other config values) and keeps its id. Otherwise a new note type is
+// created; the matched notes are moved onto it when their content is written, and their cards'
+// template ids are remapped by ordinal. Duplicate empty copies of a type this import resolved are
+// removed afterwards (see pruneDuplicateNoteTypes), so a deck damaged by an earlier re-import converges
+// back to one row per note type.
+func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pkg *apkg.Package) (map[int64]*typeTarget, int, error) {
 	existing, err := NewNoteTypeStore(tx).ListByDeck(ctx, deckID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	byOrigin := map[int64]NoteType{}
+	byOriginName := map[noteTypeMatchKey][]NoteType{}
+	byOrigin := map[int64][]NoteType{}
+	byName := map[string][]NoteType{}
 	for i := range existing {
-		cfg, err := existing[i].Config()
-		if err != nil || cfg.AnkiOrigin == nil || cfg.AnkiOrigin.NoteTypeID == 0 {
+		cfg, cerr := existing[i].Config()
+		if cerr != nil {
 			continue
 		}
-		// If a structural change already forced a new note type, several rows share one Anki
-		// origin. The highest id is the newest row and the one the notes were moved to, so a
-		// second re-import updates it instead of creating yet another type.
-		if prev, ok := byOrigin[cfg.AnkiOrigin.NoteTypeID]; !ok || existing[i].ID > prev.ID {
-			byOrigin[cfg.AnkiOrigin.NoteTypeID] = existing[i]
+		origin, ok := noteTypeOrigin(cfg)
+		if !ok {
+			continue
 		}
+		row := existing[i]
+		byOriginName[noteTypeMatchKey{origin: origin, name: row.Name}] = append(byOriginName[noteTypeMatchKey{origin: origin, name: row.Name}], row)
+		byOrigin[origin] = append(byOrigin[origin], row)
+		byName[row.Name] = append(byName[row.Name], row)
+	}
+
+	// A package may carry two clones of one source under a single origin. The origin-only fallback
+	// (rule 2) is ambiguous then, so it stays off for that origin.
+	packageOriginTypes := make(map[int64]int, len(pkg.NoteTypes))
+	for i := range pkg.NoteTypes {
+		packageOriginTypes[pkg.NoteTypes[i].OriginalID]++
 	}
 
 	now := time.Now().UTC()
 	out := make(map[int64]*typeTarget, len(pkg.NoteTypes))
 	usedRow := map[uint64]bool{}
+	// newestUnused returns the highest-id unused row of the candidates, or nil. The highest id is the
+	// newest row: after a structural change it is the row the notes were moved to, so a re-import
+	// updates it instead of creating yet another type.
+	newestUnused := func(candidates []NoteType) *NoteType {
+		var best *NoteType
+		for i := range candidates {
+			if usedRow[candidates[i].ID] {
+				continue
+			}
+			if best == nil || candidates[i].ID > best.ID {
+				best = &candidates[i]
+			}
+		}
+		return best
+	}
 	for i := range pkg.NoteTypes {
 		nt := &pkg.NoteTypes[i]
 		cfg, fieldIDs, templateIDs, err := configForNoteType(nt)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// The helper runs on the local config before the structural comparison: a package exported
 		// with include_engram_meta off carries no field, and adding it here makes the re-import
@@ -726,8 +796,46 @@ func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pk
 		notetype.EnsureMetadataField(&cfg)
 		fieldIDs, templateIDs = fieldIDsFrom(cfg), templateIDsFrom(cfg)
 		target := &typeTarget{Name: nt.Name, Config: cfg, FieldIDs: fieldIDs, TemplateIDs: templateIDs}
-		row, matched := byOrigin[nt.OriginalID]
-		if matched && !usedRow[row.ID] {
+
+		row := newestUnused(byOriginName[noteTypeMatchKey{origin: nt.OriginalID, name: nt.Name}])
+		if row == nil && packageOriginTypes[nt.OriginalID] == 1 {
+			candidates := byOrigin[nt.OriginalID]
+			unused := 0
+			var only *NoteType
+			for j := range candidates {
+				if usedRow[candidates[j].ID] {
+					continue
+				}
+				unused++
+				only = &candidates[j]
+			}
+			if unused == 1 {
+				row = only
+			}
+		}
+		if row == nil {
+			// A row imported from Anki under another id: an Engram export of a type whose Anki origin
+			// is unknown carries a fresh model id, and the stored row has to follow it by name.
+			matches := 0
+			var only *NoteType
+			for j := range byName[nt.Name] {
+				candidate := &byName[nt.Name][j]
+				if usedRow[candidate.ID] {
+					continue
+				}
+				prev, cerr := candidate.Config()
+				if cerr != nil || !sameStructure(prev, cfg) {
+					continue
+				}
+				matches++
+				only = candidate
+			}
+			if matches == 1 {
+				row = only
+			}
+		}
+
+		if row != nil {
 			prev, cerr := row.Config()
 			if cerr == nil && sameStructure(prev, cfg) {
 				copyPackageIDs(&cfg, prev)
@@ -736,7 +844,7 @@ func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pk
 				// REST write would reject.
 				validated := NoteType{ID: row.ID}
 				if err := validated.SetConfig(nt.Name, cfg); err != nil {
-					return nil, &PackageError{
+					return nil, 0, &PackageError{
 						Code:    CodePackageBadFormat,
 						Message: "Anki note type is invalid",
 						Entries: []string{fmt.Sprintf("note_type %d (%s): %v", nt.ID, nt.Name, err)},
@@ -751,10 +859,10 @@ func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pk
 					"updated_at":  now,
 					"version":     gorm.Expr("version + 1"),
 				}).Error; err != nil {
-					return nil, fmt.Errorf("update note type %q: %w", nt.Name, err)
+					return nil, 0, fmt.Errorf("update note type %q: %w", nt.Name, err)
 				}
 				if err := NewMediaNoteTypeStore(tx).Replace(ctx, row.ID, noteTypeMediaNames(target.Config)); err != nil {
-					return nil, fmt.Errorf("record media of note type %q: %w", nt.Name, err)
+					return nil, 0, fmt.Errorf("record media of note type %q: %w", nt.Name, err)
 				}
 				target.ID = row.ID
 				usedRow[row.ID] = true
@@ -765,23 +873,111 @@ func resolvePackageNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, pk
 
 		created := NoteType{DeckID: deckID, CreatedAt: now, UpdatedAt: now}
 		if err := created.SetConfig(nt.Name, target.Config); err != nil {
-			return nil, &PackageError{
+			return nil, 0, &PackageError{
 				Code:    CodePackageBadFormat,
 				Message: "Anki note type is invalid",
 				Entries: []string{fmt.Sprintf("note_type %d (%s): %v", nt.ID, nt.Name, err)},
 			}
 		}
 		if err := tx.WithContext(ctx).Create(&created).Error; err != nil {
-			return nil, fmt.Errorf("create note type %q: %w", nt.Name, err)
+			return nil, 0, fmt.Errorf("create note type %q: %w", nt.Name, err)
 		}
 		if err := NewMediaNoteTypeStore(tx).Replace(ctx, created.ID, noteTypeMediaNames(target.Config)); err != nil {
-			return nil, fmt.Errorf("record media of note type %q: %w", nt.Name, err)
+			return nil, 0, fmt.Errorf("record media of note type %q: %w", nt.Name, err)
 		}
 		target.ID = created.ID
 		usedRow[created.ID] = true
 		out[nt.ID] = target
 	}
-	return out, nil
+
+	pruned, err := pruneDuplicateNoteTypes(ctx, tx, deckID, usedRow)
+	if err != nil {
+		return nil, 0, err
+	}
+	return out, pruned, nil
+}
+
+// pruneDuplicateNoteTypes removes the empty copies of a note type this import resolved.
+//
+// A copy is a row of the same deck with the same Anki origin, the same name and the same structure
+// (field and template names in order). The earlier re-import defect created exactly that shape: an
+// origin shared by two Anki note types made the resolver overwrite the first row with the second
+// type's config and then create a new row for it, leaving an empty copy behind. Removing the copy is
+// safe by construction because only rows that no note references, not even a soft-deleted one, are
+// deleted; a copy that still holds notes is reported and left in place so nothing that is not empty
+// is ever thrown away by an import.
+//
+// Only types this import actually resolved take part, so a package cannot clean up unrelated rows of
+// the target deck. Rows that differ in structure are different versions of the type (a structural
+// change creates a new row on purpose) and are never pruned.
+func pruneDuplicateNoteTypes(ctx context.Context, tx *gorm.DB, deckID uint64, usedRow map[uint64]bool) (int, error) {
+	types, err := NewNoteTypeStore(tx).ListByDeck(ctx, deckID)
+	if err != nil {
+		return 0, err
+	}
+	groups := map[string][]NoteType{}
+	for i := range types {
+		cfg, cerr := types[i].Config()
+		if cerr != nil {
+			continue
+		}
+		origin, ok := noteTypeOrigin(cfg)
+		if !ok {
+			continue
+		}
+		key := strconv.FormatInt(origin, 10) + "\x00" + types[i].Name + "\x00" + noteTypeStructure(cfg)
+		groups[key] = append(groups[key], types[i])
+	}
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	pruned := 0
+	for _, key := range keys {
+		rows := groups[key]
+		if len(rows) < 2 {
+			continue
+		}
+		// The canonical copy is the row this import writes. When the package did not resolve this
+		// group, the duplicates are not this import's business.
+		var canonical *NoteType
+		for i := range rows {
+			if !usedRow[rows[i].ID] {
+				continue
+			}
+			if canonical == nil || rows[i].ID > canonical.ID {
+				canonical = &rows[i]
+			}
+		}
+		if canonical == nil {
+			continue
+		}
+		for i := range rows {
+			row := &rows[i]
+			if row.ID == canonical.ID {
+				continue
+			}
+			var notes int64
+			if err := tx.WithContext(ctx).Unscoped().Model(&Note{}).Where("note_type_id = ?", row.ID).Count(&notes).Error; err != nil {
+				return pruned, fmt.Errorf("count notes of duplicate note type %d: %w", row.ID, err)
+			}
+			if notes > 0 {
+				slog.Warn("import: duplicate note type keeps its notes instead of being pruned",
+					"note_type_id", row.ID, "canonical_note_type_id", canonical.ID, "notes", notes)
+				continue
+			}
+			// Delete rather than a bare row delete: it also removes the derived media reference set,
+			// which garbage collection relies on to reclaim `_`-prefixed assets.
+			if _, err := NewNoteTypeStore(tx).Delete(ctx, row.ID, NoteTypeDeleteOptions{}); err != nil {
+				slog.Warn("import: duplicate note type left in place", "note_type_id", row.ID, "reason", err)
+				continue
+			}
+			pruned++
+		}
+	}
+	return pruned, nil
 }
 
 // fieldIDsFrom returns the config's field ids in order.
@@ -1104,10 +1300,11 @@ func (s *DeckStore) importPackageInTx(ctx context.Context, tx *gorm.DB, actorUse
 	report.ExternalAssets = externalAssets(pkg)
 	report.LatexMissingImages = missingLatexImages(pkg, files, types)
 
-	targets, err := resolvePackageNoteTypes(ctx, tx, deckID, pkg)
+	targets, noteTypesPruned, err := resolvePackageNoteTypes(ctx, tx, deckID, pkg)
 	if err != nil {
 		return err
 	}
+	report.NoteTypesPruned = noteTypesPruned
 
 	// Package-provided bytes are attributed to the importer before the note writes, so the
 	// pre-write readability check sees them as supplied by the same user. dry_run writes no row.
